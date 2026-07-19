@@ -112,7 +112,20 @@ where
     S: SearchableArgInfo<ArgData>,
 {
     let mut args = arguments.to_vec();
-    let input_loc = arguments.len() - input_arg_offset_from_end;
+    let mut input_loc = arguments.len() - input_arg_offset_from_end;
+    // CUDA 13.3's cicc invocations append new flags (e.g. `--simt-only`) after
+    // the input file, so the input is no longer at a fixed offset from the end.
+    // If the expected slot holds a flag, scan backward to the nearest non-flag
+    // token.
+    while input_loc > 0 && arguments[input_loc].to_string_lossy().starts_with('-') {
+        input_loc -= 1;
+    }
+    if arguments[input_loc].to_string_lossy().starts_with('-') {
+        return CompilerArguments::CannotCache(
+            "cicc: unable to locate the input file argument",
+            None,
+        );
+    }
     let input = args.splice(input_loc..input_loc + 1, []).next().unwrap();
 
     let mut take_next = false;
@@ -349,3 +362,72 @@ counted_array!(pub static ARGS: [ArgInfo<ArgData>; _] = [
     take_arg!("--stub_file_name", PathBuf, Separated, UnhashedOutput),
     take_arg!("-o", PathBuf, Separated, Output),
 ]);
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn parse(
+        args: &[&str],
+        input_arg_offset_from_end: usize,
+    ) -> CompilerArguments<ParsedArguments> {
+        let args = args.iter().map(OsString::from).collect::<Vec<_>>();
+        parse_arguments(
+            &args,
+            Path::new("/test"),
+            Language::Ptx,
+            &ARGS[..],
+            input_arg_offset_from_end,
+        )
+    }
+
+    #[test]
+    fn test_input_at_fixed_offset_pre_cuda_13_3() {
+        // CUDA <= 13.2 shape: `... input.cpp1.ii -o out.ptx`
+        match parse(&["--gen_module_id_file", "x_0.cpp1.ii", "-o", "x_0.ptx"], 3) {
+            CompilerArguments::Ok(a) => {
+                assert_eq!(a.input, PathBuf::from("x_0.cpp1.ii"));
+                assert_eq!(
+                    a.outputs.get("obj").map(|o| o.path.clone()),
+                    Some(PathBuf::from("/test/x_0.ptx"))
+                );
+            }
+            _ => panic!("expected Ok parse"),
+        }
+    }
+
+    #[test]
+    fn test_input_shifted_by_trailing_flags_cuda_13_3() {
+        // CUDA 13.3 shape: `... input.cpp1.ii --simt-only -o out.ptx`
+        match parse(
+            &[
+                "--gen_module_id_file",
+                "x_0.cpp1.ii",
+                "--simt-only",
+                "-o",
+                "x_0.ptx",
+            ],
+            3,
+        ) {
+            CompilerArguments::Ok(a) => {
+                assert_eq!(a.input, PathBuf::from("x_0.cpp1.ii"));
+                assert!(a.common_args.iter().any(|arg| arg == "--simt-only"));
+                assert_eq!(
+                    a.outputs.get("obj").map(|o| o.path.clone()),
+                    Some(PathBuf::from("/test/x_0.ptx"))
+                );
+            }
+            _ => panic!("expected Ok parse"),
+        }
+    }
+
+    #[test]
+    fn test_all_flag_arguments_cannot_cache() {
+        match parse(&["--simt-only", "-o", "x_0.ptx"], 3) {
+            CompilerArguments::CannotCache(why, _) => {
+                assert!(why.contains("input"));
+            }
+            _ => panic!("expected CannotCache"),
+        }
+    }
+}

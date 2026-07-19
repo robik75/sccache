@@ -759,14 +759,24 @@ where
                     }
                     _ => {}
                 }
-                let group = device_compile_groups.get_mut(&args[args.len() - 3]);
+                // The group is keyed by cicc's input (the preprocessed `.cpp1.ii`
+                // file). Do not assume a fixed position: CUDA 13.3 appends new
+                // flags (e.g. `--simt-only`) after the input file.
+                let group = args
+                    .iter()
+                    .rfind(|a| a.ends_with(".cpp1.ii"))
+                    .cloned()
+                    .and_then(|k| device_compile_groups.get_mut(&k));
                 (env_vars.clone(), Cacheable::Yes, group)
             }
             Some("ptxas") => {
                 let group = device_compile_groups.values_mut().find(|cmds| {
                     if let Some(cicc) = cmds.last() {
                         if let Some(cicc_out) = cicc.args.last() {
-                            return cicc_out == &args[args.len() - 3];
+                            // Match ptxas to its cicc by the `.ptx` file name,
+                            // wherever it appears in the argument list (its
+                            // position shifts across CUDA versions).
+                            return args.iter().any(|a| a == cicc_out);
                         }
                     }
                     false
